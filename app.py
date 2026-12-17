@@ -45,12 +45,7 @@ MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "100"))
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "14"))
 COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").lower() in {"1", "true", "yes"}
 BUCKET_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$")
-PLACEHOLDER_SECRET = "replace-with-a-long-random-secret"
 
-if ADMIN_TOKEN == PLACEHOLDER_SECRET:
-    ADMIN_TOKEN = ""
-if ADMIN_PASSWORD == PLACEHOLDER_SECRET:
-    ADMIN_PASSWORD = ""
 if not (ADMIN_TOKEN or ADMIN_PASSWORD or ADMIN_PASSWORD_HASH):
     raise RuntimeError(
         "Set ADMIN_PASSWORD (or ADMIN_PASSWORD_HASH) and/or ADMIN_TOKEN to a long, unique secret"
@@ -180,8 +175,8 @@ def path_bucket_no_slash(name):
     return redirect(f"/b/{name}/", code=308)
 
 
-@app.get("/healthz")
-def healthz():
+@app.get("/health")
+def health():
     return {"status": "ok"}
 
 

@@ -1,5 +1,9 @@
 .git
+.github
 .env
+.gitignore
+.pytest_cache
+__pycache__
 README.md
-nginx
 tests
+data
