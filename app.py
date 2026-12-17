@@ -52,6 +52,18 @@ if not (ADMIN_TOKEN or ADMIN_PASSWORD or ADMIN_PASSWORD_HASH):
     )
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
+
+def find_unwritable(root, limit=5):
+    """List a few folders the app can't change, e.g. after a uid change."""
+    found = []
+    for current, dirs, _files in os.walk(root):
+        if not os.access(current, os.W_OK | os.X_OK):
+            found.append(current)
+            dirs[:] = []
+            if len(found) >= limit:
+                break
+    return found
+
 app = Flask(__name__, static_url_path="/_buckets/static")
 app.config.update(
     MAX_CONTENT_LENGTH=MAX_UPLOAD_MB * 1024 * 1024,
@@ -481,6 +493,29 @@ def too_large(_error):
     return jsonify(error=f"File exceeds the {MAX_UPLOAD_MB} MB upload limit"), 413
 
 
+PERMISSION_HINT = (
+    "The server isn't allowed to change this file or folder (permission denied). "
+    "The data folder has to belong to uid 1000: on Forge run "
+    "sudo chown -R 1000:1000 /srv/raylab/buckets"
+)
+
+
+@app.errorhandler(PermissionError)
+def permission_denied(error):
+    app.logger.error("Permission denied: %s. Run: sudo chown -R 1000:1000 on the data folder", error)
+    if request.path.startswith("/api/"):
+        return jsonify(error=PERMISSION_HINT), 500
+    return Response("Internal server error", status=500, mimetype="text/plain")
+
+
+@app.errorhandler(OSError)
+def os_error(error):
+    app.logger.exception("File operation failed")
+    if request.path.startswith("/api/"):
+        return jsonify(error=f"The file operation failed: {error.strerror or error}"), 500
+    return Response("Internal server error", status=500, mimetype="text/plain")
+
+
 @app.errorhandler(HTTPException)
 def http_error(error):
     if request.path.startswith("/api/"):
@@ -488,6 +523,14 @@ def http_error(error):
         return jsonify(error=messages.get(error.code, error.description)), error.code
     return error
 
+
+_unwritable = find_unwritable(DATA_DIR)
+if _unwritable:
+    app.logger.warning(
+        "uid %s can't write to %s (and maybe more). Deleting, moving and uploading there will fail. "
+        "Fix on the host: sudo chown -R 1000:1000 <data folder>",
+        os.getuid(), ", ".join(_unwritable),
+    )
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8080)
