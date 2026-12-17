@@ -1,71 +1,167 @@
 # Buckets
 
-A small, self-hosted, **S3-like static-site bucket host** for a Raspberry Pi.
-It has a private dashboard to create named buckets and upload files. Each
-bucket serves `index.html`, or a friendly placeholder until that file exists.
-This is for static HTML and assets, **not an S3-compatible API**—the smaller
-scope makes it practical and safe for domain placeholders.
+A small, self-hosted, **S3-like static-site bucket host** for RayLab. A private,
+sign-in protected dashboard creates named buckets and manages their files and
+folders. Each bucket serves its `index.html`, or a friendly placeholder until
+that file exists. It hosts static HTML and assets; it is **not an
+S3-compatible API**.
 
-## Deploy in Portainer
+It runs on **Forge** (Raspberry Pi 5) at `http://192.168.68.75:8400`.
 
-1. Ensure the NGINX stack uses an external Docker network named `proxy`. If it
-   uses another name, update `networks.proxy.name` in `docker-compose.yml`. If
-   NGINX does not run in Docker, remove that network section and change the
-   port mapping to `"8181:8080"` (or a free Pi port).
-2. In Portainer, create a stack from this folder as a Git repository/build
-   context and set its `ADMIN_TOKEN` environment variable to a long unique
-   secret. Generate one with `openssl rand -hex 32`.
-3. Deploy. The dashboard is at `http://PI-IP:8181/`. It requires the token for
-   every management action. For a hardened setup, put the dashboard behind an
-   authenticated HTTPS NGINX admin route and change the port binding to
-   `127.0.0.1:8181:8080` (or omit `ports` when NGINX is on the shared network).
+| Thing | Where |
+| --- | --- |
+| Code and image build | this repo |
+| Image | `ghcr.io/solutionfounders-io/buckets` (`linux/arm64`, tags `latest`, `sha-…`, versions) |
+| How it runs | [`rveldhuizen/lab-infrastructure`](https://github.com/rveldhuizen/lab-infrastructure), `hosts/forge/buckets/` |
+| Host port | `8400` → container `8080` (storage block, see `docs/ports.md` there) |
+| Data | `/srv/raylab/buckets` on Forge, mounted at `/data`; buckets live in `/data/buckets/<name>/` |
+| Health | `GET /health` returns `{"status": "ok"}` |
 
-The named Docker volume `static-buckets-data` contains every site and survives
-container upgrades. Back it up before deleting the stack with **Delete volumes**.
+## Bucket URLs
 
-## Publish a bucket
+Every bucket is reachable in two ways. This is the core of the app and does not
+change between versions.
 
-1. Open the dashboard and paste the admin token.
-2. Create a bucket such as `acme-holding` (3–63 lowercase letters, numbers,
-   and hyphens).
-3. Upload `index.html`, then upload CSS, JavaScript, and images. Enter a folder
-   such as `assets` for nested files.
-4. It is immediately served at `http://HOST:8181/b/acme-holding/`, as well as
-   through any NGINX mapping you add.
+- **Path:** `http://192.168.68.75:8400/b/<bucket>/<path>`
+- **Domain:** any request carrying the header `X-Static-Bucket: <bucket>` is
+  served from that bucket at the root of the domain. The proxy sets this header
+  per domain. A request with the header only ever reaches that bucket's files,
+  never the dashboard, sign-in page or API.
 
-To attach a custom domain, include
-`nginx/static-bucket-domain.conf.example` in that domain's NGINX server block,
-replacing `placeholder` with the bucket name. To serve below a path instead,
-use `nginx/static-bucket-path.conf.example`. Create a bucket first: the NGINX
-route will then display its placeholder instantly, and turn into a site once
-`index.html` is uploaded.
+Bucket names are 3–63 lowercase letters, numbers and hyphens, starting and
+ending with a letter or number.
 
-Do not point a public NGINX domain at the dashboard. The `X-Static-Bucket`
-header is the trusted switch selecting a public bucket; only your reverse proxy
-should set it. The dashboard API requires `ADMIN_TOKEN`; bucket content is
-intentionally public when reached through NGINX.
+## Using the dashboard
 
-## No Git repository?
+Open `http://192.168.68.75:8400/` and sign in.
 
-Portainer's web compose editor cannot build a multi-file image by itself. Copy
-this folder to the Pi and run once inside it:
+1. **New bucket** creates a bucket. It is served straight away, showing the
+   placeholder page.
+2. Drag files or a whole folder onto the page, or use **Upload files** /
+   **Upload folder**. Uploads go into the folder you are viewing and keep their
+   sub-folders. An `index.html` at the bucket root makes the bucket **Live**.
+3. In the file list you can open, copy the public link, rename or move (type a
+   new path), and delete files and folders, one at a time or several at once.
+   Search with the box or by pressing `/`.
+4. **Delete bucket** at the bottom of a bucket removes it with all its files,
+   after you type its name.
+
+## Configuration
+
+All settings come from environment variables, set in the stack's `.env` in
+lab-infrastructure.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ADMIN_USERNAME` | `admin` | Dashboard username |
+| `ADMIN_PASSWORD` | | Dashboard password |
+| `ADMIN_PASSWORD_HASH` | | Instead of `ADMIN_PASSWORD`: a hash from `python -c "from werkzeug.security import generate_password_hash as g; print(g('your-password'))"`. In `.env`, write each `$` as `$$`. |
+| `ADMIN_TOKEN` | | Token for scripts and `curl` (`X-Admin-Token` or `Authorization: Bearer`). If no password is set, it is also the dashboard password. |
+| `MAX_UPLOAD_MB` | `100` | Largest single upload |
+| `SESSION_DAYS` | `14` | How long "Keep me signed in" lasts |
+| `SESSION_COOKIE_SECURE` | `false` | Set to `true` once the dashboard is only reached over HTTPS |
+| `SECRET_KEY` | derived | Signs session cookies. By default it is derived from the secrets above, so changing a password signs everyone out. |
+| `DATA_DIR` | `/data/buckets` | Where buckets are stored inside the container |
+
+At least one of `ADMIN_PASSWORD`, `ADMIN_PASSWORD_HASH` or `ADMIN_TOKEN` must be
+set, or the container stops at start-up. After five wrong passwords, sign-in is
+slowed down with a growing delay.
+
+## Deploying and updating
+
+Every push to `main` runs the tests and publishes a new `latest` image through
+GitHub Actions (`.github/workflows/image.yml`). A `v1.2.0` tag also publishes
+`1.2.0`. Images are never built on a Pi.
+
+On Forge, as described in the lab-infrastructure stack README:
 
 ```sh
-docker build -t local/static-buckets:1.0 .
+ssh forge@192.168.68.75
+cd /opt/raylab && git pull
+/opt/raylab/scripts/up.sh buckets     # pulls the newest image and recreates the container
+docker logs -f buckets
 ```
 
-Then remove the `build: .` line from the compose file, paste the rest into
-Portainer's Web editor, set `ADMIN_TOKEN`, and deploy. A small private Git
-repository for this folder is usually the easiest update path.
+The container runs as uid 1000, so `/srv/raylab/buckets` must belong to
+`1000:1000`.
 
-## Optional API
+Backups need nothing extra: buckets are plain files under `/srv/raylab`, which
+Forge's nightly NVMe backup already covers.
 
-With `TOKEN` set locally:
+## Giving a bucket its own domain
+
+nginx-proxy-manager on Nexus (`http://192.168.2.10:8200`) handles every name.
+Add a **Proxy Host**:
+
+- Domain: for example `acme.veldhuizen.io`
+- Forward to `http` `192.168.68.75` port `8400`
+- **Advanced** tab, custom NGINX configuration (replace `acme-holding` with
+  the bucket name):
+
+  ```nginx
+  location / {
+      proxy_set_header X-Static-Bucket acme-holding;
+      include conf.d/include/proxy.conf;
+  }
+  ```
+
+  The header has to sit inside `location /`: NGINX ignores a server-level
+  `proxy_set_header` once the location sets its own headers. NPM drops its
+  default `location /` when the Advanced field has one, and `proxy.conf` adds
+  the usual forward headers and the `proxy_pass` to the address above.
+
+- **SSL** tab: request a Let's Encrypt certificate with the Route 53 DNS
+  challenge, and turn on Force SSL.
+
+`*.veldhuizen.io` already resolves through the Route 53 wildcard, so no DNS
+change is needed. Create the bucket first: the domain then shows its
+placeholder until `index.html` is uploaded.
+
+To give the dashboard itself a name, add a separate Proxy Host **without** that
+header, protect it with the LAN and VPN Access List, and set
+`SESSION_COOKIE_SECURE=true`. Never add the `X-Static-Bucket` header to the
+dashboard's host, and never point a public domain at the dashboard.
+
+## API
+
+The dashboard uses a JSON API. Scripts can call it with `ADMIN_TOKEN`:
 
 ```sh
-curl -H "X-Admin-Token: $TOKEN" http://PI-IP:8181/api/buckets
+B=http://192.168.68.75:8400
+curl -H "X-Admin-Token: $TOKEN" $B/api/buckets
 curl -X POST -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"name":"my-site"}' http://PI-IP:8181/api/buckets
-curl -X POST -H "X-Admin-Token: $TOKEN" \
-  -F file=@index.html http://PI-IP:8181/api/buckets/my-site/upload
+  -d '{"name":"my-site"}' $B/api/buckets
+curl -X POST -H "X-Admin-Token: $TOKEN" -F file=@index.html $B/api/buckets/my-site/upload
+# Several files into a folder at once
+curl -X POST -H "X-Admin-Token: $TOKEN" -F path=assets \
+  -F file=@style.css -F file=@app.js $B/api/buckets/my-site/upload
 ```
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/buckets` | List buckets with file count, size and whether they are live |
+| `POST /api/buckets` | Create `{"name": "..."}` |
+| `DELETE /api/buckets/<name>` | Delete an empty bucket; add `?confirm=<name>` to delete one with files |
+| `GET /api/buckets/<name>/files` | File tree |
+| `POST /api/buckets/<name>/upload` | Upload one or more `file` fields, with an optional `path` folder |
+| `POST /api/buckets/<name>/folders` | Create a folder, `{"path": "assets/img"}` |
+| `POST /api/buckets/<name>/move` | Rename or move, `{"from": "a.html", "to": "pages/a.html"}` |
+| `DELETE /api/buckets/<name>/files/<path>` | Delete a file; add `?recursive=1` for a folder |
+
+From the dashboard, the API uses the sign-in session plus a CSRF token instead.
+
+## Development
+
+```sh
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt pytest
+pytest
+DATA_DIR=./data ADMIN_PASSWORD=dev python app.py   # http://localhost:8080, sign in as admin / dev
+```
+
+| Path | What |
+| --- | --- |
+| `app.py` | Flask app: bucket serving, sign-in, API |
+| `templates/` | Sign-in page and dashboard shell |
+| `static/` | Dashboard CSS and JavaScript (no build step) |
+| `tests/` | pytest suite |
