@@ -123,3 +123,28 @@ def test_login_backoff(client):
     response = login(client)  # correct password, but still blocked
     assert response.status_code == 401
     assert b"Too many attempts" in response.data
+
+
+def test_permission_error_gives_a_clear_message(client, monkeypatch):
+    client.post("/api/buckets", json={"name": "ray-lab"}, headers=auth())
+    client.post("/api/buckets/ray-lab/folders", json={"path": "img"}, headers=auth())
+    module = sys.modules["app"]
+
+    def denied(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(module.shutil, "rmtree", denied)
+    for response in (
+        client.delete("/api/buckets/ray-lab/files/img?recursive=1", headers=auth()),
+        client.delete("/api/buckets/ray-lab?confirm=ray-lab", headers=auth()),
+    ):
+        assert response.status_code == 500
+        assert "chown -R 1000:1000" in response.get_json()["error"]
+
+
+def test_empty_folder_and_bucket_with_empty_folders_can_be_deleted(client):
+    client.post("/api/buckets", json={"name": "ray-lab"}, headers=auth())
+    client.post("/api/buckets/ray-lab/folders", json={"path": "img"}, headers=auth())
+    client.post("/api/buckets/ray-lab/folders", json={"path": "css"}, headers=auth())
+    assert client.delete("/api/buckets/ray-lab/files/img?recursive=1", headers=auth()).status_code == 204
+    assert client.delete("/api/buckets/ray-lab?confirm=ray-lab", headers=auth()).status_code == 204

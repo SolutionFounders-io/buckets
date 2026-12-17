@@ -440,7 +440,7 @@
     const label = items.length === 1 ? `“${items[0].name}”` : plural(items.length, 'item');
     const ok = await modal({
       title: `Delete ${label}?`,
-      body: `<p>${folders.length ? `This deletes ${plural(fileCount, 'file')}, including everything inside the selected folder${folders.length > 1 ? 's' : ''}. ` : ''}This cannot be undone.</p>`,
+      body: `<p>${folders.length && fileCount ? `This deletes ${plural(fileCount, 'file')}, including everything inside the selected folder${folders.length > 1 ? 's' : ''}. ` : folders.length ? `${folders.length > 1 ? 'These folders are' : 'This folder is'} empty. ` : ''}This cannot be undone.</p>`,
       ok: 'Delete',
       danger: true,
       submit: async () => {
