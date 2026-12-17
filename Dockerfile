@@ -9,6 +9,8 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && chown -R app:app /data /app
 
 COPY app.py .
+COPY templates ./templates
+COPY static ./static
 USER app
 EXPOSE 8080
 VOLUME ["/data"]

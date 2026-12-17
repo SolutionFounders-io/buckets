@@ -5,8 +5,13 @@ services:
     container_name: buckets
     restart: unless-stopped
     environment:
-      ADMIN_TOKEN: ${ADMIN_TOKEN:?Set ADMIN_TOKEN in Portainer's environment variables}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      SESSION_DAYS: ${SESSION_DAYS:-14}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
     volumes:
       - static-buckets-data:/data
     ports:
