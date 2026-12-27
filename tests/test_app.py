@@ -148,3 +148,22 @@ def test_empty_folder_and_bucket_with_empty_folders_can_be_deleted(client):
     client.post("/api/buckets/ray-lab/folders", json={"path": "css"}, headers=auth())
     assert client.delete("/api/buckets/ray-lab/files/img?recursive=1", headers=auth()).status_code == 204
     assert client.delete("/api/buckets/ray-lab?confirm=ray-lab", headers=auth()).status_code == 204
+
+
+def test_home_screen_icon_and_manifest_are_public(client):
+    # Phones fetch these without the login session when adding the app.
+    login_page = client.get("/login").get_data(as_text=True)
+    icon = re.search(r'rel="apple-touch-icon"[^>]* href="([^"]+)"', login_page).group(1)
+    manifest_url = re.search(r'rel="manifest" href="([^"]+)"', login_page).group(1)
+    response = client.get(icon)
+    assert response.status_code == 200
+    assert response.mimetype == "image/png"
+    response = client.get(manifest_url)
+    assert response.status_code == 200
+    assert response.mimetype == "application/manifest+json"
+    manifest = response.get_json()
+    for entry in manifest["icons"]:
+        assert client.get(manifest_url.rsplit("/", 1)[0] + "/" + entry["src"]).status_code == 200
+    login(client)
+    dashboard = client.get("/").get_data(as_text=True)
+    assert icon in dashboard and manifest_url in dashboard
