@@ -61,6 +61,9 @@ lab-infrastructure.
 | `SESSION_DAYS` | `14` | How long "Keep me signed in" lasts |
 | `DASHBOARD_URL` | | The dashboard's own address, for example `https://buckets.example.com`. Sign-in then works only there. See [below](#keep-sites-away-from-the-dashboard). |
 | `BUCKETS_URL` | | Address that serves `/b/<bucket>/`, for example `http://192.168.68.75:8400`. Required with `DASHBOARD_URL`, on a different hostname. |
+| `DEPLOY_URL` | | Public `https` address that accepts deploys and nothing else. Deploys are off without it. Needs `DASHBOARD_URL`. See [below](#deploying-a-site-from-github). |
+| `DEPLOY_KEEP` | `5` | Earlier versions kept per bucket |
+| `DEPLOY_MAX_MB` | `500` | Largest unpacked site. The zip itself is limited by `MAX_UPLOAD_MB`. |
 | `SESSION_COOKIE_SECURE` | `false`, or `true` when `DASHBOARD_URL` is `https` | Send the session cookie over HTTPS only |
 | `SECRET_KEY` | derived | Signs session cookies. By default it is derived from the secrets above, so changing a password signs everyone out. |
 | `DATA_DIR` | `/data/buckets` | Where buckets are stored inside the container |
@@ -137,6 +140,62 @@ undo it, remove both settings.
 
 Never point a public domain at the dashboard.
 
+## Deploying a site from GitHub
+
+A GitHub action can replace a bucket's files on every push or version tag. Every
+bucket is **closed** until you open it, under **Deploys** in the dashboard:
+
+| Setting | Who can deploy |
+| --- | --- |
+| Closed (default) | Nobody. Only the dashboard and `ADMIN_TOKEN` change files. |
+| One GitHub repository | Only that repository, from the branch or version tags you choose. GitHub signs a short-lived token for each run, so no key is stored. The first deploy also pins the repository's id: a new repository with the same name is refused. |
+| Anyone with a key | Whoever has the key, for this bucket only. The key is shown once and can be replaced at any time. |
+
+### Set up the server once
+
+1. Set up the separate [dashboard address](#keep-sites-away-from-the-dashboard).
+   Deploys don't work without it.
+2. In nginx-proxy-manager, add a public Proxy Host, for example
+   `deploy.example.com`, to `http` `192.168.68.75` port `8400`, with a
+   certificate and Force SSL. On the **Advanced** tab:
+
+   ```nginx
+   client_max_body_size 100m;
+   location /deploy/ {
+       proxy_set_header X-Static-Bucket "";
+       include conf.d/include/proxy.conf;
+   }
+   location / {
+       return 404;
+   }
+   ```
+
+3. Set `DEPLOY_URL=https://deploy.example.com` and restart the stack.
+
+That address accepts deploys and nothing else. The app enforces this too, so a
+mistake in the proxy doesn't expose the dashboard or the API. Forge must be able
+to reach `token.actions.githubusercontent.com` to check GitHub's signatures.
+
+### Set up each site
+
+1. Open the bucket, choose **Change** under **Deploys**, and link the repository.
+2. Choose **Show workflow** and save it in the site's repository as
+   `.github/workflows/deploy.yml`. If the site needs a build, add those steps to
+   the `build` job and set `SITE_DIR` to the output folder.
+
+Anyone who can push to the linked branch or create a matching tag can publish the
+site, so protect that branch or those tags in GitHub.
+
+### What a deploy does
+
+The zip is unpacked and checked next to the live files, then swapped in at once.
+If anything is wrong, the live site stays as it was. A deploy replaces **all**
+files in the bucket, including ones uploaded by hand. The replaced version is
+kept, and **Restore** brings it back.
+
+Refused: hidden files such as `.env` or `.git` (except `.well-known`), links,
+paths that leave the bucket, and a zip without `index.html` at the top.
+
 ## API
 
 The dashboard uses a JSON API. Scripts can call it with `ADMIN_TOKEN`:
@@ -161,6 +220,8 @@ curl -X POST -H "X-Admin-Token: $TOKEN" -F path=assets \
 | `POST /api/buckets/<name>/upload` | Upload one or more `file` fields, with an optional `path` folder |
 | `POST /api/buckets/<name>/folders` | Create a folder, `{"path": "assets/img"}` |
 | `POST /api/buckets/<name>/move` | Rename or move, `{"from": "a.html", "to": "pages/a.html"}` |
+| `GET /api/buckets/<name>/deploy` | Deploy settings and versions; `PUT` changes the settings |
+| `POST /api/buckets/<name>/deploy/restore` | Make a kept version live, `{"id": "..."}` |
 | `DELETE /api/buckets/<name>/files/<path>` | Delete a file; add `?recursive=1` for a folder |
 
 From the dashboard, the API uses the sign-in session plus a CSRF token instead.
@@ -177,6 +238,7 @@ DATA_DIR=./data ADMIN_PASSWORD=dev python app.py   # http://localhost:8080, sign
 | Path | What |
 | --- | --- |
 | `app.py` | Flask app: bucket serving, sign-in, API |
-| `templates/` | Sign-in page and dashboard shell |
+| `deploys.py` | Deploy permissions, unpacking, version switching |
+| `templates/` | Sign-in page, dashboard shell, GitHub workflow for sites |
 | `static/` | Dashboard CSS and JavaScript (no build step) |
 | `tests/` | pytest suite |

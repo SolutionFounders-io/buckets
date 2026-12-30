@@ -21,8 +21,40 @@ jobs:
       - run: pip install -r requirements.txt pytest
       - run: pytest -q
 
+  # Checks our token handling against a real token and GitHub's real keys.
+  github-token:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - run: |
+          TOKEN=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://deploy.example.com" | jq -r .value)
+          echo "::add-mask::$TOKEN"
+          TOKEN="$TOKEN" python - <<'EOF'
+          import os
+          import deploys
+          token = os.environ["TOKEN"]
+          claims = deploys.github_claims(token, "https://deploy.example.com")
+          assert claims["repository"] == os.environ["GITHUB_REPOSITORY"]
+          assert str(claims["repository_id"]) == os.environ["GITHUB_REPOSITORY_ID"]
+          try:
+              deploys.github_claims(token, "https://other.example.com")
+          except deploys.Refused:
+              print("real token accepted, wrong audience refused")
+          else:
+              raise SystemExit("a token for another address was accepted")
+          EOF
+
   build:
-    needs: test
+    needs: [test, github-token]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:

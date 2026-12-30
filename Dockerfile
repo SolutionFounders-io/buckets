@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && mkdir -p /data/buckets \
     && chown -R 1000:1000 /data
 
-COPY app.py .
+COPY app.py deploys.py ./
 COPY templates ./templates
 COPY static ./static
 
