@@ -59,7 +59,9 @@ lab-infrastructure.
 | `ADMIN_TOKEN` | | Token for scripts and `curl` (`X-Admin-Token` or `Authorization: Bearer`). If no password is set, it is also the dashboard password. |
 | `MAX_UPLOAD_MB` | `100` | Largest single upload |
 | `SESSION_DAYS` | `14` | How long "Keep me signed in" lasts |
-| `SESSION_COOKIE_SECURE` | `false` | Set to `true` once the dashboard is only reached over HTTPS |
+| `DASHBOARD_URL` | | The dashboard's own address, for example `https://buckets.example.com`. Sign-in then works only there. See [below](#keep-sites-away-from-the-dashboard). |
+| `BUCKETS_URL` | | Address that serves `/b/<bucket>/`, for example `http://192.168.68.75:8400`. Required with `DASHBOARD_URL`, on a different hostname. |
+| `SESSION_COOKIE_SECURE` | `false`, or `true` when `DASHBOARD_URL` is `https` | Send the session cookie over HTTPS only |
 | `SECRET_KEY` | derived | Signs session cookies. By default it is derived from the secrets above, so changing a password signs everyone out. |
 | `DATA_DIR` | `/data/buckets` | Where buckets are stored inside the container |
 
@@ -117,10 +119,23 @@ Add a **Proxy Host**:
 change is needed. Create the bucket first: the domain then shows its
 placeholder until `index.html` is uploaded.
 
-To give the dashboard itself a name, add a separate Proxy Host **without** that
-header, protect it with the LAN and VPN Access List, and set
-`SESSION_COOKIE_SECURE=true`. Never add the `X-Static-Bucket` header to the
-dashboard's host, and never point a public domain at the dashboard.
+## Keep sites away from the dashboard
+
+Without `DASHBOARD_URL`, sites under `/b/<bucket>/` and the dashboard share one
+address. A script in a site, for example from a bad npm package, can then act as
+you if you open that site through `/b/` while signed in.
+
+1. Add a separate Proxy Host for the dashboard, for example
+   `buckets.example.com`, **without** the `X-Static-Bucket` header. Protect it
+   with the LAN and VPN Access List and turn on Force SSL.
+2. Set `DASHBOARD_URL=https://buckets.example.com` and
+   `BUCKETS_URL=http://192.168.68.75:8400`, then restart the stack.
+
+Sign-in then works only on the dashboard's name, and no site is served there.
+Bucket URLs, public domains and `ADMIN_TOKEN` scripts keep working as before. To
+undo it, remove both settings.
+
+Never point a public domain at the dashboard.
 
 ## API
 

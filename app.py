@@ -19,6 +19,7 @@ import time
 from datetime import timedelta
 from functools import wraps
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 from flask import (
     Flask,
@@ -43,7 +44,13 @@ ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", "")
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "100"))
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "14"))
-COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").lower() in {"1", "true", "yes"}
+# With DASHBOARD_URL set, sign-in works only on that hostname and buckets are
+# never served there, so a script inside a site can't use the dashboard session.
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").strip().rstrip("/")
+BUCKETS_URL = os.getenv("BUCKETS_URL", "").strip().rstrip("/")
+COOKIE_SECURE = os.getenv(
+    "SESSION_COOKIE_SECURE", "true" if DASHBOARD_URL.startswith("https://") else "false"
+).lower() in {"1", "true", "yes"}
 BUCKET_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$")
 
 if not (ADMIN_TOKEN or ADMIN_PASSWORD or ADMIN_PASSWORD_HASH):
@@ -51,6 +58,22 @@ if not (ADMIN_TOKEN or ADMIN_PASSWORD or ADMIN_PASSWORD_HASH):
         "Set ADMIN_PASSWORD (or ADMIN_PASSWORD_HASH) and/or ADMIN_TOKEN to a long, unique secret"
     )
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def url_hostname(setting, value):
+    parts = urlsplit(value)
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.path:
+        raise RuntimeError(f"{setting} must look like https://buckets.example.com, without a path")
+    return parts.hostname
+
+
+DASHBOARD_HOST = url_hostname("DASHBOARD_URL", DASHBOARD_URL) if DASHBOARD_URL else ""
+if DASHBOARD_HOST:
+    if not BUCKETS_URL:
+        raise RuntimeError("DASHBOARD_URL also needs BUCKETS_URL, the address that serves /b/<bucket>/")
+    # Cookies ignore the port, so the hostnames themselves have to differ.
+    if url_hostname("BUCKETS_URL", BUCKETS_URL) == DASHBOARD_HOST:
+        raise RuntimeError("DASHBOARD_URL and BUCKETS_URL must use different hostnames")
 
 
 def find_unwritable(root, limit=5):
@@ -164,6 +187,32 @@ def serve_bucket(name, path=""):
     abort(404)
 
 
+def on_dashboard_host():
+    """True where the dashboard may be used: everywhere, unless it has its own host."""
+    if not DASHBOARD_HOST:
+        return True
+    return urlsplit(f"//{request.host}").hostname == DASHBOARD_HOST
+
+
+@app.before_request
+def separate_dashboard_host():
+    if not DASHBOARD_HOST:
+        return None
+    if on_dashboard_host():
+        # Site files must never load on the dashboard's own origin.
+        if request.headers.get("X-Static-Bucket"):
+            abort(404)
+        if request.path.startswith("/b/"):
+            if request.method not in {"GET", "HEAD"}:
+                abort(405)
+            return redirect(BUCKETS_URL + quote(request.path))
+    elif not request.headers.get("X-Static-Bucket") and request.path in {"/", "/login", "/logout"}:
+        if request.method not in {"GET", "HEAD"}:
+            abort(404)
+        return redirect(DASHBOARD_URL + "/")
+    return None
+
+
 @app.before_request
 def domain_bucket():
     # NGINX sets this trusted routing header per public domain. When it is
@@ -244,7 +293,7 @@ def token_ok():
 
 
 def logged_in():
-    return session.get("user") == ADMIN_USERNAME
+    return on_dashboard_host() and session.get("user") == ADMIN_USERNAME
 
 
 def csrf_token():
@@ -269,6 +318,13 @@ def api_auth(view):
         return view(*args, **kwargs)
 
     return wrapper
+
+
+def no_framing(response):
+    """Stop other sites, including hosted buckets, from framing the dashboard."""
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -300,7 +356,8 @@ def login():
             record_failure(ip)
             error = "That username and password don't match."
     status = 401 if error else 200
-    return render_template("login.html", error=error, username=username, csrf=csrf_token()), status
+    page = render_template("login.html", error=error, username=username, csrf=csrf_token())
+    return no_framing(Response(page, status=status))
 
 
 @app.post("/logout")
@@ -314,12 +371,13 @@ def logout():
 def dashboard():
     if not logged_in():
         return redirect(url_for("login"))
-    return render_template(
+    return no_framing(Response(render_template(
         "dashboard.html",
         csrf=csrf_token(),
         user=ADMIN_USERNAME,
         max_upload_mb=MAX_UPLOAD_MB,
-    )
+        buckets_url=BUCKETS_URL if DASHBOARD_HOST else "",
+    )))
 
 
 # --------------------------------------------------------------------------
@@ -530,6 +588,12 @@ if _unwritable:
         "uid %s can't write to %s (and maybe more). Deleting, moving and uploading there will fail. "
         "Fix on the host: sudo chown -R 1000:1000 <data folder>",
         os.getuid(), ", ".join(_unwritable),
+    )
+
+if not DASHBOARD_HOST:
+    app.logger.warning(
+        "DASHBOARD_URL is not set: sites under /b/ share the dashboard's address, so a script in a "
+        "site can act as you while you are signed in. See 'Keep sites away from the dashboard' in the README."
     )
 
 if __name__ == "__main__":

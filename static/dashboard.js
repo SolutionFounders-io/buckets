@@ -45,7 +45,9 @@
     return date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
   }
 
-  const publicUrl = (bucket, path = '') => `${location.origin}/b/${encodeURIComponent(bucket)}/${enc(path)}`;
+  // Buckets live on another hostname when the dashboard has its own.
+  const bucketsUrl = document.querySelector('meta[name="buckets-url"]').content || location.origin;
+  const publicUrl = (bucket, path = '') => `${bucketsUrl}/b/${encodeURIComponent(bucket)}/${enc(path)}`;
 
   function fileKind(name) {
     const ext = name.split('.').pop().toLowerCase();
