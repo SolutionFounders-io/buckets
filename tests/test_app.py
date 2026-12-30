@@ -167,3 +167,60 @@ def test_home_screen_icon_and_manifest_are_public(client):
     login(client)
     dashboard = client.get("/").get_data(as_text=True)
     assert icon in dashboard and manifest_url in dashboard
+
+
+DASHBOARD = "https://dash.example.com"
+
+
+@pytest.fixture()
+def split_client(client, monkeypatch):
+    monkeypatch.setenv("DASHBOARD_URL", DASHBOARD)
+    monkeypatch.setenv("BUCKETS_URL", "http://192.0.2.1:8400")
+    sys.modules.pop("app", None)
+    module = importlib.import_module("app")
+    with module.app.test_client() as c:
+        yield c
+
+
+def test_dashboard_host_never_serves_buckets(split_client):
+    c = split_client
+    c.post("/api/buckets", json={"name": "site"}, headers=auth())
+    response = c.get("/b/site/a%20b.html", base_url=DASHBOARD)
+    assert response.status_code == 302
+    assert response.headers["Location"] == "http://192.0.2.1:8400/b/site/a%20b.html"
+    assert c.get("/", base_url=DASHBOARD, headers={"X-Static-Bucket": "site"}).status_code == 404
+
+
+def test_session_only_works_on_dashboard_host(split_client):
+    c = split_client
+    c.post("/api/buckets", json={"name": "site"}, headers=auth())
+    page = c.get("/login", base_url=DASHBOARD)
+    assert page.headers["X-Frame-Options"] == "DENY"
+    signed_in = c.post("/login", base_url=DASHBOARD, data={
+        "username": "ray", "password": PASSWORD, "csrf": csrf_from(page.get_data(as_text=True))})
+    assert signed_in.status_code == 302
+    assert "Secure" in signed_in.headers["Set-Cookie"]
+    assert c.get("/api/buckets", base_url=DASHBOARD).status_code == 200
+    # Even when the browser presents the very same cookie on the buckets host.
+    cookie = signed_in.headers["Set-Cookie"].split(";")[0]
+    other = {"base_url": "http://192.0.2.1:8400", "headers": {"Cookie": cookie}}
+    assert c.get("/api/buckets", **other).status_code == 401
+    assert c.get("/", **other).headers["Location"] == DASHBOARD + "/"
+    assert c.post("/login", **other).status_code == 404
+
+
+def test_buckets_domains_and_token_work_beside_dashboard_host(split_client):
+    c = split_client
+    c.post("/api/buckets", json={"name": "site"}, headers=auth())
+    assert c.get("/b/site/").status_code == 200
+    assert c.get("/", headers={"X-Static-Bucket": "site"}).status_code == 200
+    assert c.get("/health").status_code == 200
+
+
+@pytest.mark.parametrize("buckets_url", ["", "http://dash.example.com:8400", "192.0.2.1:8400"])
+def test_unsafe_dashboard_settings_stop_startup(client, monkeypatch, buckets_url):
+    monkeypatch.setenv("DASHBOARD_URL", DASHBOARD)
+    monkeypatch.setenv("BUCKETS_URL", buckets_url)
+    sys.modules.pop("app", None)
+    with pytest.raises(RuntimeError):
+        importlib.import_module("app")

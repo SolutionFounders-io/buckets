@@ -45,7 +45,9 @@
     return date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
   }
 
-  const publicUrl = (bucket, path = '') => `${location.origin}/b/${encodeURIComponent(bucket)}/${enc(path)}`;
+  // Buckets live on another hostname when the dashboard has its own.
+  const bucketsUrl = document.querySelector('meta[name="buckets-url"]').content || location.origin;
+  const publicUrl = (bucket, path = '') => `${bucketsUrl}/b/${encodeURIComponent(bucket)}/${enc(path)}`;
 
   function fileKind(name) {
     const ext = name.split('.').pop().toLowerCase();
@@ -111,7 +113,8 @@
         try { finish(await submit(form) ?? true); }
         catch (error) { $('#modal-error').textContent = error.message; okBtn.disabled = false; }
       };
-      dialog.onclose = () => finish(false);
+      // The close event arrives late, when a follow-up dialog may already be open.
+      dialog.onclose = () => { if (!dialog.open) finish(false); };
       $('[data-action="modal-cancel"]').onclick = () => finish(false);
       dialog.showModal();
       const input = $('input', dialog);
@@ -126,7 +129,8 @@
   }
 
   async function loadTree() {
-    state.tree = await api(bucketApi(state.bucket, '/files'));
+    [state.tree, state.deploy] = await Promise.all([
+      api(bucketApi(state.bucket, '/files')), api(bucketApi(state.bucket, '/deploy'))]);
   }
 
   function nodeAt(pieces) {
@@ -174,7 +178,7 @@
     renderNav();
     if (!bucket) return renderOverview();
     if (changedBucket || !state.tree) {
-      state.tree = null;
+      state.tree = state.deploy = null;
       renderBucket();
       try { await loadTree(); }
       catch (error) { toast(error.message, 'error'); go(null); return; }
@@ -362,6 +366,7 @@
       </div>
       <div class="panel">${tableHtml}</div>
       <p class="hint">${plural(stats.files, 'file')} · ${formatSize(stats.size)} · Tip: drop files or whole folders anywhere on this page to upload them into the current folder.</p>
+      ${state.path.length ? '' : deploysHtml()}
       ${state.path.length ? '' : `<div class="danger-zone">
         <div><strong>Delete bucket</strong><p>Removes <code>${esc(name)}</code> and every file in it. Its URL stops working.</p></div>
         <button class="btn" data-action="delete-bucket">${icon('trash')} Delete bucket</button>
@@ -482,9 +487,132 @@
     go(null);
   }
 
-  async function copy(text) {
-    try { await navigator.clipboard.writeText(text); toast('Link copied'); }
-    catch { window.prompt('Copy this link', text); }
+  async function copy(text, done = 'Link copied') {
+    try { await navigator.clipboard.writeText(text); toast(done); }
+    catch { window.prompt('Copy this text', text); }
+  }
+
+  // ------------------------------------------------------------------ deploys
+  function releaseLabel(release) {
+    if (release.by === 'github') return `${release.repository} · ${release.ref} · ${release.commit.slice(0, 7)}`;
+    return release.by === 'key' ? 'Deploy key' : 'Uploaded in the dashboard';
+  }
+
+  function deploysHtml() {
+    const d = state.deploy;
+    if (!d) return '';
+    const open = d.mode !== 'closed';
+    const badge = !d.available ? 'Off' : { closed: 'Closed', github: 'GitHub', key: 'Key' }[d.mode];
+    const text = !d.available ? 'Set DEPLOY_URL on the server to allow deploys. See the README.'
+      : d.mode === 'github' ? `Only ${d.repository}, ${d.refType === 'tag' ? 'version tags' : 'branch'} ${d.ref}, can deploy here.${d.confirmed ? '' : ' Waiting for its first deploy.'}`
+      : d.mode === 'key' ? 'Anyone with this bucket’s key can deploy here.'
+      : 'Only you can change files, from this dashboard or with the admin key.';
+    const row = (release, live) => `<li><span>${esc(releaseLabel(release))}<small>${esc(formatDate(release.time))}</small></span>
+      ${live ? '<span class="badge badge-live">Live</span>' : `<button class="btn btn-sm" data-action="restore-release" data-release="${esc(release.id)}">Restore</button>`}</li>`;
+    const rows = [...(d.current ? [row(d.current, true)] : []), ...d.releases.map(r => row(r, false))];
+    return `<section class="panel deploys">
+      <div class="deploys-head">
+        <div><strong>Deploys</strong> <span class="badge ${d.available && open ? 'badge-live' : 'badge-idle'}">${badge}</span><p>${esc(text)}</p></div>
+        <div class="deploys-actions">
+          ${d.workflow ? '<button class="btn" data-action="show-workflow">Show workflow</button>' : ''}
+          ${d.available && d.mode === 'key' ? '<button class="btn" data-action="new-deploy-key">Replace key</button>' : ''}
+          ${d.available ? '<button class="btn" data-action="deploy-settings">Change</button>' : ''}
+        </div>
+      </div>
+      ${rows.length ? `<ul class="releases">${rows.join('')}</ul>` : ''}
+    </section>`;
+  }
+
+  async function saveDeploy(bucket, json) {
+    const result = await api(bucketApi(bucket, '/deploy'), { method: 'PUT', json });
+    const { key } = result;
+    delete result.key;
+    if (state.bucket === bucket) { state.deploy = result; renderBucket(); }
+    return key || true;
+  }
+
+  async function showKey(key) {
+    if (typeof key !== 'string') return;
+    const wanted = await modal({
+      title: 'Copy the deploy key',
+      body: `<p>This key is shown only once. In the site’s GitHub repository, add it as an Actions secret named <code>BUCKETS_DEPLOY_KEY</code>.</p>
+        <label class="field">Key<input value="${esc(key)}" readonly></label>`,
+      ok: 'Copy key',
+    });
+    if (wanted) copy(key, 'Key copied');
+  }
+
+  async function deploySettings() {
+    const bucket = state.bucket;
+    const d = state.deploy;
+    const option = (value, label, current) => `<option value="${value}" ${value === current ? 'selected' : ''}>${label}</option>`;
+    const pending = modal({
+      title: `Deploys to ${bucket}`,
+      body: `<label class="field">Who can deploy<select name="mode">
+          ${option('closed', 'Nobody (closed)', d.mode)}${option('github', 'One GitHub repository', d.mode)}${option('key', 'Anyone with a key', d.mode)}</select></label>
+        <div data-for="github">
+          <label class="field">Repository<input name="repository" value="${esc(d.repository || '')}" placeholder="owner/name" autocomplete="off" spellcheck="false"></label>
+          <label class="field">Deploy from<select name="refType">${option('branch', 'A branch', d.refType)}${option('tag', 'Version tags', d.refType)}</select></label>
+          <label class="field">Branch or tag<input name="ref" value="${esc(d.ref || 'main')}" autocomplete="off" spellcheck="false">
+          <small>For example main, or v* for every version tag.</small></label>
+        </div>
+        <p class="hint">Each deploy replaces all files in this bucket. Earlier versions are kept so you can restore them.</p>`,
+      ok: 'Save',
+      submit: form => {
+        const { mode, repository, refType, ref } = form.elements;
+        return saveDeploy(bucket, { mode: mode.value, repository: repository.value, refType: refType.value, ref: ref.value });
+      },
+    });
+    const form = $('#modal-form');
+    const sync = () => { $('[data-for="github"]', form).hidden = form.elements.mode.value !== 'github'; };
+    form.elements.mode.onchange = sync;
+    form.elements.refType.onchange = () => {
+      const { refType, ref } = form.elements;
+      if (refType.value === 'tag' && ref.value === 'main') ref.value = 'v*';
+      else if (refType.value === 'branch' && ref.value === 'v*') ref.value = 'main';
+    };
+    sync();
+    const key = await pending;
+    if (!key) return;
+    toast('Deploy settings saved');
+    showKey(key);
+  }
+
+  async function newDeployKey() {
+    const bucket = state.bucket;
+    const key = await modal({
+      title: 'Replace the deploy key?',
+      body: '<p>The current key stops working straight away.</p>',
+      ok: 'Replace key',
+      danger: true,
+      submit: () => saveDeploy(bucket, { mode: 'key', newKey: true }),
+    });
+    if (key) showKey(key);
+  }
+
+  async function showWorkflow() {
+    const text = state.deploy.workflow;
+    const wanted = await modal({
+      title: 'GitHub workflow',
+      body: `<p>Save this in the site’s repository as <code>.github/workflows/deploy.yml</code>.</p>
+        <label class="field">Workflow<textarea readonly spellcheck="false">${esc(text)}</textarea></label>`,
+      ok: 'Copy workflow',
+    });
+    if (wanted) copy(text, 'Workflow copied');
+  }
+
+  async function restoreRelease(id) {
+    const bucket = state.bucket;
+    const release = state.deploy.releases.find(r => r.id === id);
+    const ok = await modal({
+      title: 'Restore this version?',
+      body: `<p>${esc(releaseLabel(release))}, ${esc(formatDate(release.time))}, goes live now. The current version is kept.</p>`,
+      ok: 'Restore',
+      submit: () => api(bucketApi(bucket, '/deploy/restore'), { method: 'POST', json: { id } }),
+    });
+    if (!ok) return;
+    toast('Version restored');
+    refreshBucket();
   }
 
   // ------------------------------------------------------------------ uploads
@@ -682,6 +810,10 @@
       case 'delete-selected': return deletePaths([...state.selected]);
       case 'clear-selection': state.selected.clear(); return renderBucket();
       case 'delete-bucket': return deleteBucket();
+      case 'deploy-settings': return deploySettings();
+      case 'new-deploy-key': return newDeployKey();
+      case 'show-workflow': return showWorkflow();
+      case 'restore-release': return restoreRelease(target.dataset.release);
       case 'close-uploads': $('#uploads').hidden = true; return;
       case 'open-sidebar': return $('#app').classList.add('nav-open');
       case 'close-sidebar': return $('#app').classList.remove('nav-open');

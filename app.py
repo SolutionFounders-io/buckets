@@ -19,6 +19,7 @@ import time
 from datetime import timedelta
 from functools import wraps
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 from flask import (
     Flask,
@@ -36,6 +37,8 @@ from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.security import check_password_hash
 from werkzeug.utils import secure_filename
 
+import deploys
+
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data/buckets")).resolve()
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
@@ -43,7 +46,18 @@ ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", "")
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "100"))
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "14"))
-COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").lower() in {"1", "true", "yes"}
+# With DASHBOARD_URL set, sign-in works only on that hostname and buckets are
+# never served there, so a script inside a site can't use the dashboard session.
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").strip().rstrip("/")
+BUCKETS_URL = os.getenv("BUCKETS_URL", "").strip().rstrip("/")
+# The only address that accepts deploys, and it accepts nothing else. Without it
+# deploys are off.
+DEPLOY_URL = os.getenv("DEPLOY_URL", "").strip().rstrip("/")
+DEPLOY_KEEP = max(1, int(os.getenv("DEPLOY_KEEP", "5")))
+DEPLOY_MAX_MB = int(os.getenv("DEPLOY_MAX_MB", "500"))
+COOKIE_SECURE = os.getenv(
+    "SESSION_COOKIE_SECURE", "true" if DASHBOARD_URL.startswith("https://") else "false"
+).lower() in {"1", "true", "yes"}
 BUCKET_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$")
 
 if not (ADMIN_TOKEN or ADMIN_PASSWORD or ADMIN_PASSWORD_HASH):
@@ -51,6 +65,33 @@ if not (ADMIN_TOKEN or ADMIN_PASSWORD or ADMIN_PASSWORD_HASH):
         "Set ADMIN_PASSWORD (or ADMIN_PASSWORD_HASH) and/or ADMIN_TOKEN to a long, unique secret"
     )
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def url_hostname(setting, value):
+    parts = urlsplit(value)
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.path:
+        raise RuntimeError(f"{setting} must look like https://buckets.example.com, without a path")
+    return parts.hostname
+
+
+DASHBOARD_HOST = url_hostname("DASHBOARD_URL", DASHBOARD_URL) if DASHBOARD_URL else ""
+if DASHBOARD_HOST:
+    if not BUCKETS_URL:
+        raise RuntimeError("DASHBOARD_URL also needs BUCKETS_URL, the address that serves /b/<bucket>/")
+    # Cookies ignore the port, so the hostnames themselves have to differ.
+    if url_hostname("BUCKETS_URL", BUCKETS_URL) == DASHBOARD_HOST:
+        raise RuntimeError("DASHBOARD_URL and BUCKETS_URL must use different hostnames")
+
+DEPLOY_HOST = url_hostname("DEPLOY_URL", DEPLOY_URL) if DEPLOY_URL else ""
+if DEPLOY_HOST:
+    if not DEPLOY_URL.startswith("https://"):
+        raise RuntimeError("DEPLOY_URL must start with https://")
+    if not DASHBOARD_HOST:
+        raise RuntimeError("DEPLOY_URL also needs DASHBOARD_URL, so deployed sites can't reach the dashboard")
+    if DEPLOY_HOST in {DASHBOARD_HOST, url_hostname("BUCKETS_URL", BUCKETS_URL)}:
+        raise RuntimeError("DEPLOY_URL must use a hostname of its own")
+
+store = deploys.Store(DATA_DIR, keep=DEPLOY_KEEP, max_bytes=DEPLOY_MAX_MB * 1024 * 1024)
 
 
 def find_unwritable(root, limit=5):
@@ -164,6 +205,47 @@ def serve_bucket(name, path=""):
     abort(404)
 
 
+def request_host():
+    try:
+        return (urlsplit(f"//{request.host}").hostname or "").rstrip(".")
+    except ValueError:
+        return ""
+
+
+@app.before_request
+def deploy_host_only_deploys():
+    """The deploy address is public, so nothing else may answer there."""
+    if DEPLOY_HOST and request_host() == DEPLOY_HOST:
+        if request.endpoint != "deploy" or request.headers.get("X-Static-Bucket"):
+            abort(404)
+
+
+def on_dashboard_host():
+    """True where the dashboard may be used: everywhere, unless it has its own host."""
+    if not DASHBOARD_HOST:
+        return True
+    return request_host() == DASHBOARD_HOST
+
+
+@app.before_request
+def separate_dashboard_host():
+    if not DASHBOARD_HOST:
+        return None
+    if on_dashboard_host():
+        # Site files must never load on the dashboard's own origin.
+        if request.headers.get("X-Static-Bucket"):
+            abort(404)
+        if request.path.startswith("/b/"):
+            if request.method not in {"GET", "HEAD"}:
+                abort(405)
+            return redirect(BUCKETS_URL + quote(request.path))
+    elif not request.headers.get("X-Static-Bucket") and request.path in {"/", "/login", "/logout"}:
+        if request.method not in {"GET", "HEAD"}:
+            abort(404)
+        return redirect(DASHBOARD_URL + "/")
+    return None
+
+
 @app.before_request
 def domain_bucket():
     # NGINX sets this trusted routing header per public domain. When it is
@@ -190,6 +272,33 @@ def path_bucket_no_slash(name):
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+# --------------------------------------------------------------------------
+# Deploys
+# --------------------------------------------------------------------------
+
+@app.post("/deploy/<name>")
+def deploy(name):
+    """Replace a bucket's files with the zip in the request body."""
+    if not DEPLOY_HOST or request_host() != DEPLOY_HOST:
+        abort(404)
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    try:
+        if scheme.lower() != "bearer" or not token or not valid_bucket(name):
+            raise deploys.Refused("no token, or not a bucket name")
+        release = store.deploy(name, token.strip(), DEPLOY_URL, request.stream, app.config["MAX_CONTENT_LENGTH"])
+    except deploys.Refused as reason:
+        # The caller gets one answer for every reason, so it can't probe buckets.
+        app.logger.warning("Deploy to %r refused: %s", name[:63], reason)
+        return jsonify(error="Not allowed to deploy to this bucket. Check its deploy settings in the dashboard."), 403
+    except deploys.BadUpload as problem:
+        return jsonify(error=str(problem)), 400
+    except deploys.Unavailable as problem:
+        app.logger.error("Can't fetch GitHub's signing keys: %s", problem)
+        return jsonify(error="Can't check the GitHub token right now. Try again in a minute."), 503
+    app.logger.warning("Deployed %s to %s from %s", release["id"], name, release.get("repository", "a deploy key"))
+    return jsonify(id=release["id"], files=release["files"], size=release["size"]), 201
 
 
 # --------------------------------------------------------------------------
@@ -244,7 +353,7 @@ def token_ok():
 
 
 def logged_in():
-    return session.get("user") == ADMIN_USERNAME
+    return on_dashboard_host() and session.get("user") == ADMIN_USERNAME
 
 
 def csrf_token():
@@ -269,6 +378,13 @@ def api_auth(view):
         return view(*args, **kwargs)
 
     return wrapper
+
+
+def no_framing(response):
+    """Stop other sites, including hosted buckets, from framing the dashboard."""
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -300,7 +416,8 @@ def login():
             record_failure(ip)
             error = "That username and password don't match."
     status = 401 if error else 200
-    return render_template("login.html", error=error, username=username, csrf=csrf_token()), status
+    page = render_template("login.html", error=error, username=username, csrf=csrf_token())
+    return no_framing(Response(page, status=status))
 
 
 @app.post("/logout")
@@ -314,12 +431,13 @@ def logout():
 def dashboard():
     if not logged_in():
         return redirect(url_for("login"))
-    return render_template(
+    return no_framing(Response(render_template(
         "dashboard.html",
         csrf=csrf_token(),
         user=ADMIN_USERNAME,
         max_upload_mb=MAX_UPLOAD_MB,
-    )
+        buckets_url=BUCKETS_URL if DASHBOARD_HOST else "",
+    )))
 
 
 # --------------------------------------------------------------------------
@@ -358,7 +476,9 @@ def create_bucket():
     directory = bucket_dir(name)
     if directory.exists():
         return jsonify(error="Bucket already exists"), 409
-    directory.mkdir()
+    with store.lock(name):
+        store.forget(name)
+        directory.mkdir()
     return jsonify(name=name), 201
 
 
@@ -367,14 +487,65 @@ def create_bucket():
 def delete_bucket(name):
     directory = existing_bucket(name)
     # A non-empty bucket is only erased when the caller repeats its name.
-    if request.args.get("confirm") == name:
-        shutil.rmtree(directory)
-        return "", 204
-    try:
-        directory.rmdir()
-    except OSError:
-        return jsonify(error="Bucket is not empty. Confirm with its name to delete it and all its files."), 409
+    with store.lock(name):
+        if request.args.get("confirm") == name:
+            shutil.rmtree(directory)
+        else:
+            try:
+                directory.rmdir()
+            except OSError:
+                return jsonify(error="Bucket is not empty. Confirm with its name to delete it and all its files."), 409
+        store.forget(name)
     return "", 204
+
+
+def deploy_settings(name, state, key=None):
+    """What the dashboard may see: never the stored hash of a key."""
+    shown = {k: state.get(k) for k in ("mode", "repository", "refType", "ref", "current", "releases")}
+    shown.update(available=bool(DEPLOY_HOST), confirmed=bool(state.get("repositoryId")), workflow=None)
+    if DEPLOY_HOST and state["mode"] != "closed":
+        shown["workflow"] = render_template(
+            "deploy-workflow.yml",
+            bucket=name,
+            mode=state["mode"],
+            ref_type=state.get("refType", "branch"),
+            ref=state.get("ref", "main"),
+            deploy_url=DEPLOY_URL,
+        )
+    if key:
+        shown["key"] = key
+    return jsonify(shown)
+
+
+@app.get("/api/buckets/<name>/deploy")
+@api_auth
+def get_deploy_settings(name):
+    existing_bucket(name)
+    return deploy_settings(name, store.load(name))
+
+
+@app.put("/api/buckets/<name>/deploy")
+@api_auth
+def set_deploy_settings(name):
+    existing_bucket(name)
+    body = request.get_json(silent=True)
+    try:
+        state, key = store.configure(name, body if isinstance(body, dict) else {})
+    except deploys.BadUpload as problem:
+        return jsonify(error=str(problem)), 400
+    return deploy_settings(name, state, key)
+
+
+@app.post("/api/buckets/<name>/deploy/restore")
+@api_auth
+def restore_release(name):
+    existing_bucket(name)
+    body = request.get_json(silent=True)
+    try:
+        store.restore(name, str((body if isinstance(body, dict) else {}).get("id", "")))
+    except LookupError:
+        return jsonify(error="That version is no longer kept"), 404
+    return deploy_settings(name, store.load(name))
 
 
 @app.get("/api/buckets/<name>/files")
@@ -505,6 +676,8 @@ def permission_denied(error):
     app.logger.error("Permission denied: %s. Run: sudo chown -R 1000:1000 on the data folder", error)
     if request.path.startswith("/api/"):
         return jsonify(error=PERMISSION_HINT), 500
+    if request.path.startswith("/deploy/"):
+        return jsonify(error="The server could not store the site"), 500
     return Response("Internal server error", status=500, mimetype="text/plain")
 
 
@@ -513,6 +686,8 @@ def os_error(error):
     app.logger.exception("File operation failed")
     if request.path.startswith("/api/"):
         return jsonify(error=f"The file operation failed: {error.strerror or error}"), 500
+    if request.path.startswith("/deploy/"):
+        return jsonify(error="The server could not store the site"), 500
     return Response("Internal server error", status=500, mimetype="text/plain")
 
 
@@ -530,6 +705,12 @@ if _unwritable:
         "uid %s can't write to %s (and maybe more). Deleting, moving and uploading there will fail. "
         "Fix on the host: sudo chown -R 1000:1000 <data folder>",
         os.getuid(), ", ".join(_unwritable),
+    )
+
+if not DASHBOARD_HOST:
+    app.logger.warning(
+        "DASHBOARD_URL is not set: sites under /b/ share the dashboard's address, so a script in a "
+        "site can act as you while you are signed in. See 'Keep sites away from the dashboard' in the README."
     )
 
 if __name__ == "__main__":
